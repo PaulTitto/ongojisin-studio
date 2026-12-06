@@ -1,0 +1,22 @@
+# Environment secrets
+.env
+
+# Runtime data & media artifacts
+history.db
+history.db-shm
+history.db-wal
+demo_test_5s/
+staging/*
+!staging/.gitkeep
+output/*
+!output/.gitkeep
+logs/*
+!logs/.gitkeep
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/

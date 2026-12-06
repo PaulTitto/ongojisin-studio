@@ -1,0 +1,17 @@
+# Core utilities & configuration
+python-dotenv>=1.0.1
+rich>=13.7.0
+pydantic>=2.7.0
+Pillow>=10.3.0
+
+# Stage 1: Cross-platform USB hardware watcher
+wmi>=1.5.1; sys_platform == "win32"
+pywin32>=306; sys_platform == "win32"
+pyudev>=0.24.3; sys_platform == "linux"
+
+# Stage 2: Local speech transcription (faster-whisper / CTranslate2)
+faster-whisper>=1.0.3
+
+# Stage 2 & 3: AI Director (Gemini 2.5 Flash / OpenAI-compatible) & Google Veo Intro
+google-genai>=1.10.0
+openai>=1.40.0
