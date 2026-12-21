@@ -78,13 +78,17 @@ class AppConfig:
     logs_dir: Path
     db_path: Path
 
-    # Stage 1: USB Watcher & Ingest
-    video_extensions: Tuple[str, ...] = (".mkv", ".mok", ".mp4", ".mov")
+    # Stage 1: USB Watcher, DIT Offload Pro & Ingest
+    video_extensions: Tuple[str, ...] = (".mkv", ".mok", ".mp4", ".mov", ".mxf", ".mts")
     usb_poll_interval: float = 2.5
     usb_settle_seconds: float = 3.0
     dedupe_mode: str = "content_and_serial"  # content_and_serial | serial_only
     scan_existing_on_start: bool = False
     min_video_size_bytes: int = 1024  # Skip 0-byte / stub files
+    enable_dit_checksum: bool = True
+    dit_checksum_algo: str = "sha256"  # sha256 | xxhash64
+    dit_archive_dir: str = ""  # Optional dual-copy backup root (e.g. D:\Film_Archive)
+    generate_dit_report: bool = True
 
     # Stage 2: Whisper Transcription
     whisper_model: str = "small"
@@ -126,6 +130,18 @@ class AppConfig:
     veo_timeout_seconds: int = 420
     veo_per_clip: bool = False  # False = 1 intro per session (cost-efficient), True = per clip
 
+    # Stage 3B: DIT Color LUT (.cube) & Dailies Security (Timecode + Watermark)
+    luts_dir: Path = field(default_factory=lambda: Path("assets/luts"))
+    enable_lut: bool = False
+    lut_path: str = ""  # Path to active .cube 3D LUT file
+    lut_interp: str = "tetrahedral"  # tetrahedral | trilinear
+    enable_timecode_burnin: bool = False
+    timecode_position: str = "bottom_center"  # bottom_center | top_right | bottom_right | top_left
+    enable_watermark: bool = False
+    watermark_text: str = "CONFIDENTIAL — ONGOJISIN STUDIO — CLIENT REVIEW"
+    watermark_opacity: float = 0.28
+    watermark_position: str = "center"  # center | top_right | bottom_left
+
     # Stage 4: FFmpeg Compositing & Render (.mov)
     ffmpeg_bin: str = "ffmpeg"
     ffprobe_bin: str = "ffprobe"
@@ -138,6 +154,15 @@ class AppConfig:
     audio_sample_rate: int = 48000
     cleanup_staging: bool = True
 
+    # Stage 5: Auto-Delivery & Production Notifications (Director / Client)
+    cloud_sync_dir: str = ""  # Local Google Drive / OneDrive / NAS sync folder
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    telegram_send_report: bool = True
+    webhook_url: str = ""  # Discord / Slack / n8n / Generic JSON Webhook
+    whatsapp_fonnte_token: str = ""
+    whatsapp_target: str = ""  # Phone number or WA group ID
+
     # Logging
     log_level: str = "INFO"
 
@@ -145,6 +170,7 @@ class AppConfig:
         """Create required runtime directories if they do not exist."""
         for directory in (
             self.assets_dir,
+            self.luts_dir,
             self.staging_dir,
             self.output_dir,
             self.logs_dir,
@@ -187,13 +213,17 @@ class AppConfig:
             logs_dir=_rel("LOGS_DIR", "logs"),
             db_path=_rel("DB_PATH", "history.db"),
             video_extensions=_env_extensions(
-                "VIDEO_EXTENSIONS", (".mkv", ".mok", ".mp4", ".mov")
+                "VIDEO_EXTENSIONS", (".mkv", ".mok", ".mp4", ".mov", ".mxf", ".mts")
             ),
             usb_poll_interval=max(0.5, _env_float("USB_POLL_INTERVAL", 2.5)),
             usb_settle_seconds=max(0.0, _env_float("USB_SETTLE_SECONDS", 3.0)),
             dedupe_mode=_env_str("DEDUPE_MODE", "content_and_serial").lower(),
             scan_existing_on_start=_env_bool("SCAN_EXISTING_ON_START", False),
             min_video_size_bytes=max(0, _env_int("MIN_VIDEO_SIZE_BYTES", 1024)),
+            enable_dit_checksum=_env_bool("ENABLE_DIT_CHECKSUM", True),
+            dit_checksum_algo=_env_str("DIT_CHECKSUM_ALGO", "sha256").lower(),
+            dit_archive_dir=_env_str("DIT_ARCHIVE_DIR", ""),
+            generate_dit_report=_env_bool("GENERATE_DIT_REPORT", True),
             whisper_model=_env_str("WHISPER_MODEL", "small"),
             whisper_device=_env_str("WHISPER_DEVICE", "auto").lower(),
             whisper_compute_type=_env_str("WHISPER_COMPUTE_TYPE", "auto").lower(),
@@ -228,6 +258,18 @@ class AppConfig:
             veo_poll_interval=max(5, _env_int("VEO_POLL_INTERVAL", 15)),
             veo_timeout_seconds=max(60, _env_int("VEO_TIMEOUT_SECONDS", 420)),
             veo_per_clip=_env_bool("VEO_PER_CLIP", False),
+            luts_dir=_rel("LUTS_DIR", "assets/luts"),
+            enable_lut=_env_bool("ENABLE_LUT", False),
+            lut_path=_env_str("LUT_PATH", ""),
+            lut_interp=_env_str("LUT_INTERP", "tetrahedral").lower(),
+            enable_timecode_burnin=_env_bool("ENABLE_TIMECODE_BURNIN", False),
+            timecode_position=_env_str("TIMECODE_POSITION", "bottom_center").lower(),
+            enable_watermark=_env_bool("ENABLE_WATERMARK", False),
+            watermark_text=_env_str(
+                "WATERMARK_TEXT", "CONFIDENTIAL — ONGOJISIN STUDIO — CLIENT REVIEW"
+            ),
+            watermark_opacity=min(1.0, max(0.05, _env_float("WATERMARK_OPACITY", 0.28))),
+            watermark_position=_env_str("WATERMARK_POSITION", "center").lower(),
             ffmpeg_bin=_env_str("FFMPEG_BIN", "ffmpeg"),
             ffprobe_bin=_env_str("FFPROBE_BIN", "ffprobe"),
             video_encoder=_env_str("VIDEO_ENCODER", "auto").lower(),
@@ -238,6 +280,13 @@ class AppConfig:
             audio_bitrate=_env_str("AUDIO_BITRATE", "192k"),
             audio_sample_rate=_env_int("AUDIO_SAMPLE_RATE", 48000),
             cleanup_staging=_env_bool("CLEANUP_STAGING", True),
+            cloud_sync_dir=_env_str("CLOUD_SYNC_DIR", ""),
+            telegram_bot_token=_env_str("TELEGRAM_BOT_TOKEN", ""),
+            telegram_chat_id=_env_str("TELEGRAM_CHAT_ID", ""),
+            telegram_send_report=_env_bool("TELEGRAM_SEND_REPORT", True),
+            webhook_url=_env_str("WEBHOOK_URL", ""),
+            whatsapp_fonnte_token=_env_str("WHATSAPP_FONNTE_TOKEN", ""),
+            whatsapp_target=_env_str("WHATSAPP_TARGET", ""),
             log_level=_env_str("LOG_LEVEL", "INFO").upper(),
         )
         config.ensure_directories()
@@ -252,6 +301,10 @@ class AppConfig:
             "USB_SETTLE_SECONDS": str(self.usb_settle_seconds),
             "DEDUPE_MODE": self.dedupe_mode,
             "SCAN_EXISTING_ON_START": "true" if self.scan_existing_on_start else "false",
+            "ENABLE_DIT_CHECKSUM": "true" if self.enable_dit_checksum else "false",
+            "DIT_CHECKSUM_ALGO": self.dit_checksum_algo,
+            "DIT_ARCHIVE_DIR": self.dit_archive_dir,
+            "GENERATE_DIT_REPORT": "true" if self.generate_dit_report else "false",
             "WHISPER_MODEL": self.whisper_model,
             "WHISPER_DEVICE": self.whisper_device,
             "WHISPER_COMPUTE_TYPE": self.whisper_compute_type,
@@ -278,10 +331,26 @@ class AppConfig:
             "VEO_MODEL": self.veo_model,
             "VEO_DURATION_SECONDS": str(self.veo_duration_seconds),
             "VEO_PER_CLIP": "true" if self.veo_per_clip else "false",
+            "ENABLE_LUT": "true" if self.enable_lut else "false",
+            "LUT_PATH": self.lut_path,
+            "LUT_INTERP": self.lut_interp,
+            "ENABLE_TIMECODE_BURNIN": "true" if self.enable_timecode_burnin else "false",
+            "TIMECODE_POSITION": self.timecode_position,
+            "ENABLE_WATERMARK": "true" if self.enable_watermark else "false",
+            "WATERMARK_TEXT": self.watermark_text,
+            "WATERMARK_OPACITY": f"{self.watermark_opacity:.2f}",
+            "WATERMARK_POSITION": self.watermark_position,
             "FFMPEG_BIN": self.ffmpeg_bin,
             "FFPROBE_BIN": self.ffprobe_bin,
             "VIDEO_ENCODER": self.video_encoder,
             "CLEANUP_STAGING": "true" if self.cleanup_staging else "false",
+            "CLOUD_SYNC_DIR": self.cloud_sync_dir,
+            "TELEGRAM_BOT_TOKEN": self.telegram_bot_token,
+            "TELEGRAM_CHAT_ID": self.telegram_chat_id,
+            "TELEGRAM_SEND_REPORT": "true" if self.telegram_send_report else "false",
+            "WEBHOOK_URL": self.webhook_url,
+            "WHATSAPP_FONNTE_TOKEN": self.whatsapp_fonnte_token,
+            "WHATSAPP_TARGET": self.whatsapp_target,
             "LOG_LEVEL": self.log_level,
         }
 

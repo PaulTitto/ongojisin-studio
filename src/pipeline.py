@@ -25,12 +25,14 @@ from src.branding import BrandingManager
 from src.compositor import RenderedClip, VideoCompositor
 from src.config import AppConfig
 from src.database import HistoryDB
+from src.dit_offload import CameraCardProfile, generate_dit_offload_report
 from src.ingest_stitcher import (
     compute_source_fingerprint,
     discover_video_files,
     ingest_and_stitch,
 )
 from src.logger import get_logger
+from src.notifier import DeliveryReport, deliver_session_outputs
 from src.transcriber import transcribe_video
 from src.usb_watcher import USBDevice
 from src.utils import build_session_id, check_binary
@@ -66,6 +68,10 @@ class PipelineSummary:
     encoder_used: str
     staging_cleaned: bool
     elapsed_seconds: float
+    camera_profile: Optional[CameraCardProfile] = None
+    dit_verified_count: int = 0
+    dit_report_path: Optional[Path] = None
+    delivery_report: Optional[DeliveryReport] = None
 
 
 class AutoClipPipeline:
@@ -261,11 +267,11 @@ class AutoClipPipeline:
         current_stage = 1
         try:
             # ------------------------------------------------------------------
-            # Stage 1: Auto-Ingest & Lossless Stitching
+            # Stage 1: DIT Offload Pro (Camera Detect + Checksum) & Lossless Stitching
             # ------------------------------------------------------------------
             self._emit(
                 "stage_update",
-                f"Stage 1: Menyalin & menggabungkan {len(video_files)} video mentah (lossless concat)...",
+                f"Stage 1 (DIT): Offload & verifikasi checksum {len(video_files)} video mentah...",
                 stage=1,
                 state="running",
                 progress=12.0,
@@ -274,14 +280,48 @@ class AutoClipPipeline:
                 source_files=video_files,
                 session_id=session_id,
                 config=self.config,
+                source_root=src,
             )
+
+            # Persist DIT checksum records into SQLite history.db
+            verified_count = sum(1 for r in ingest_res.offload_records if r.verified)
+            cam_profile_label = (
+                ingest_res.camera_profile.display_label
+                if ingest_res.camera_profile
+                else "Generic Media"
+            )
+            for rec in ingest_res.offload_records:
+                self.db.record_dit_offload(
+                    session_id=session_id,
+                    source_file=rec.source_path,
+                    dest_file=rec.dest_path,
+                    archive_file=rec.archive_path or "",
+                    camera_brand=rec.camera_brand,
+                    camera_role=rec.camera_role,
+                    file_size_bytes=rec.file_size_bytes,
+                    source_checksum=rec.source_checksum,
+                    dest_checksum=rec.dest_checksum,
+                    checksum_algo=rec.checksum_algo,
+                    verified=rec.verified,
+                )
+            self.db.update_session_progress(
+                session_id,
+                camera_profile=cam_profile_label,
+                dit_verified_count=verified_count,
+            )
+
             self._emit(
                 "stage_update",
-                f"Stage 1 selesai: video gabungan {ingest_res.media_info.duration:.1f}s ({ingest_res.media_info.width}x{ingest_res.media_info.height})",
+                f"Stage 1 selesai: {cam_profile_label} • {verified_count}/{len(ingest_res.offload_records)} checksum verified • {ingest_res.media_info.duration:.1f}s",
                 stage=1,
                 state="done",
                 progress=28.0,
-                data={"stitched_video": str(ingest_res.stitched_video)},
+                data={
+                    "stitched_video": str(ingest_res.stitched_video),
+                    "camera_profile": ingest_res.camera_profile.to_dict() if ingest_res.camera_profile else None,
+                    "dit_verified_count": verified_count,
+                    "offload_records": [r.to_manifest_dict() for r in ingest_res.offload_records],
+                },
             )
 
             # ------------------------------------------------------------------
@@ -462,6 +502,76 @@ class AutoClipPipeline:
             )
             elapsed = round(time.monotonic() - started_at, 2)
 
+            rendered_clip_dicts = [
+                {
+                    "clip_index": c.clip_index,
+                    "title": c.highlight.title,
+                    "start": c.highlight.start,
+                    "end": c.highlight.end,
+                    "promo_hook": c.highlight.promo_hook,
+                    "intro_source": c.intro_source,
+                    "encoder_used": c.encoder_used,
+                    "output_path": str(c.output_path),
+                    "file_size_bytes": c.file_size_bytes,
+                }
+                for c in rendered_clips
+            ]
+
+            # Generate DIT Offload Report HTML + JSON manifest inside output folder
+            dit_report_path: Optional[Path] = None
+            active_lut_name = branding_mgr.lut_path.name if branding_mgr.lut_path else ""
+            if self.config.generate_dit_report and ingest_res.camera_profile is not None:
+                dit_report_path, _manifest_path = generate_dit_offload_report(
+                    session_id=session_id,
+                    device_label=label,
+                    device_serial=device_serial,
+                    source_path=src,
+                    output_dir=session_output_dir,
+                    camera_profile=ingest_res.camera_profile,
+                    offload_records=ingest_res.offload_records,
+                    rendered_clips=rendered_clip_dicts,
+                    lut_name=active_lut_name,
+                    timecode_enabled=self.config.enable_timecode_burnin,
+                    watermark_text=self.config.watermark_text if self.config.enable_watermark else "",
+                )
+                self.db.update_session_progress(
+                    session_id,
+                    dit_report_path=str(dit_report_path),
+                )
+                self._emit(
+                    "dit_report_ready",
+                    f"Laporan DIT Offload siap: {dit_report_path.name}",
+                    stage=4,
+                    state="running",
+                    progress=96.0,
+                    data={"dit_report_path": str(dit_report_path)},
+                )
+
+            # Stage 5: Automated Delivery & Notifications (Cloud/NAS Sync, Telegram, Webhook, WhatsApp)
+            delivery_report = deliver_session_outputs(
+                config=self.config,
+                session_id=session_id,
+                device_label=label,
+                camera_profile_label=cam_profile_label,
+                raw_count=len(ingest_res.offload_records),
+                verified_count=verified_count,
+                clips=rendered_clip_dicts,
+                output_dir=session_output_dir,
+                dit_report_path=dit_report_path,
+                lut_name=active_lut_name,
+                elapsed_seconds=elapsed,
+            )
+            if delivery_report.channels:
+                ok_channels = [c.channel for c in delivery_report.channels if c.ok]
+                self._emit(
+                    "delivery_completed",
+                    f"Notifikasi / Sync dikirim ({', '.join(ok_channels) if ok_channels else 'cek log'})",
+                    stage=4,
+                    state="running",
+                    progress=98.0,
+                    data=delivery_report.to_dict(),
+                )
+
             # Persist session report in ./logs/ before removing staging
             self._write_session_report(
                 session_id=session_id,
@@ -471,6 +581,8 @@ class AutoClipPipeline:
                 encoder_used=encoder_used,
                 rendered_clips=rendered_clips,
                 elapsed_seconds=elapsed,
+                dit_report_path=dit_report_path,
+                delivery_report=delivery_report,
             )
 
             # Auto-cleanup ./staging/<session_id>/
@@ -517,6 +629,10 @@ class AutoClipPipeline:
                 encoder_used=encoder_used,
                 staging_cleaned=staging_cleaned,
                 elapsed_seconds=elapsed,
+                camera_profile=ingest_res.camera_profile,
+                dit_verified_count=verified_count,
+                dit_report_path=dit_report_path,
+                delivery_report=delivery_report,
             )
 
             self._emit(
@@ -533,6 +649,9 @@ class AutoClipPipeline:
                     "encoder_used": encoder_used,
                     "staging_cleaned": staging_cleaned,
                     "elapsed_seconds": elapsed,
+                    "dit_verified_count": verified_count,
+                    "dit_report_path": str(dit_report_path) if dit_report_path else "",
+                    "delivery": delivery_report.to_dict(),
                 },
             )
             return summary
@@ -564,6 +683,8 @@ class AutoClipPipeline:
         encoder_used: str,
         rendered_clips: List[RenderedClip],
         elapsed_seconds: float,
+        dit_report_path: Optional[Path] = None,
+        delivery_report: Optional[DeliveryReport] = None,
     ) -> None:
         report_path = self.config.logs_dir / f"{session_id}_summary.json"
         payload = {
@@ -573,6 +694,8 @@ class AutoClipPipeline:
             "ai_provider_used": ai_provider,
             "encoder_used": encoder_used,
             "elapsed_seconds": elapsed_seconds,
+            "dit_report_path": str(dit_report_path) if dit_report_path else "",
+            "delivery": delivery_report.to_dict() if delivery_report else {},
             "clips": [
                 {
                     "clip_index": c.clip_index,

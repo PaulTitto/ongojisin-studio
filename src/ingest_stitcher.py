@@ -15,6 +15,14 @@ import shutil
 from typing import List, Optional, Tuple
 
 from src.config import AppConfig
+from src.dit_offload import (
+    CameraCardProfile,
+    OffloadFileRecord,
+    classify_file_camera_role,
+    detect_camera_card,
+    enrich_offload_records_with_media,
+    verified_offload_copy,
+)
 from src.logger import get_logger
 from src.utils import (
     FFmpegError,
@@ -41,7 +49,7 @@ IGNORED_DIR_NAMES = {
 
 @dataclass
 class IngestResult:
-    """Artifacts produced by Stage 1 (Auto-Ingest & Stitching)."""
+    """Artifacts produced by Stage 1 (DIT Offload Pro + Lossless Stitching)."""
 
     session_staging_dir: Path
     raw_dir: Path
@@ -51,6 +59,12 @@ class IngestResult:
     stitched_video: Path
     media_info: MediaInfo
     used_stream_copy: bool
+    camera_profile: Optional[CameraCardProfile] = None
+    offload_records: List[OffloadFileRecord] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.offload_records is None:
+            self.offload_records = []
 
 
 def _natural_sort_key(text: str) -> List[object]:
@@ -59,7 +73,7 @@ def _natural_sort_key(text: str) -> List[object]:
 
 def discover_video_files(
     source_path: Path | str,
-    extensions: Tuple[str, ...] = (".mkv", ".mok", ".mp4", ".mov"),
+    extensions: Tuple[str, ...] = (".mkv", ".mok", ".mp4", ".mov", ".mxf", ".mts"),
     min_size_bytes: int = 1024,
 ) -> List[Path]:
     """Find raw video files in `source_path` sorted chronologically by creation time."""
@@ -247,8 +261,10 @@ def ingest_and_stitch(
     source_files: List[Path],
     session_id: str,
     config: AppConfig,
+    *,
+    source_root: Optional[Path] = None,
 ) -> IngestResult:
-    """Copy raw clips into `./staging/<session_id>/raw/` and stitch losslessly via FFmpeg."""
+    """DIT-verified offload copy into `./staging/<session_id>/raw/` (plus optional archive) and lossless FFmpeg stitch."""
     if not source_files:
         raise ValueError("No raw video files provided for ingest.")
 
@@ -256,18 +272,63 @@ def ingest_and_stitch(
     raw_dir = session_staging_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
 
-    staged_files: List[Path] = []
+    detect_root = source_root or source_files[0].parent
+    camera_profile = detect_camera_card(detect_root, source_files)
     logger.info(
-        "[Stage 1] Copying %d raw video file(s) to staging: %s",
+        "[Stage 1 / DIT] Detected camera card: %s (color hint: %s, checksum=%s)",
+        camera_profile.display_label,
+        camera_profile.suggested_color_space,
+        config.dit_checksum_algo.upper() if config.enable_dit_checksum else "disabled",
+    )
+
+    archive_root: Optional[Path] = None
+    if config.dit_archive_dir and config.dit_archive_dir.strip():
+        archive_root = Path(config.dit_archive_dir.strip()) / session_id
+        logger.info("[Stage 1 / DIT] Dual-Copy Archive enabled -> %s", archive_root)
+
+    staged_files: List[Path] = []
+    offload_records: List[OffloadFileRecord] = []
+    logger.info(
+        "[Stage 1] Offloading %d raw video file(s) to staging: %s",
         len(source_files),
         raw_dir,
     )
     for idx, src in enumerate(source_files, start=1):
         safe_stem = sanitize_filename(src.stem, max_length=48)
-        dest = raw_dir / f"{idx:04d}_{safe_stem}{src.suffix.lower()}"
-        shutil.copy2(src, dest)
+        cam_brand, cam_role = classify_file_camera_role(src, camera_profile)
+        dest = raw_dir / f"{idx:04d}_{cam_role}_{safe_stem}{src.suffix.lower()}"
+        arch_dest = (archive_root / cam_role / src.name) if archive_root is not None else None
+
+        rec = verified_offload_copy(
+            index=idx,
+            src=src,
+            dst=dest,
+            algo=config.dit_checksum_algo,
+            verify=config.enable_dit_checksum,
+            archive_dst=arch_dest,
+            camera_brand=cam_brand,
+            camera_role=cam_role,
+        )
         staged_files.append(dest)
-        logger.debug("Copied [%d/%d]: %s -> %s", idx, len(source_files), src.name, dest.name)
+        offload_records.append(rec)
+        logger.info(
+            "  [DIT %d/%d] %s [%s] -> %s | %s=%s… (%s)",
+            idx,
+            len(source_files),
+            src.name,
+            cam_role,
+            dest.name,
+            rec.checksum_algo.upper(),
+            rec.source_checksum[:12],
+            "VERIFIED" if rec.verified else "COPIED",
+        )
+
+    if config.generate_dit_report:
+        enrich_offload_records_with_media(
+            offload_records,
+            ffmpeg_bin=config.ffmpeg_bin,
+            ffprobe_bin=config.ffprobe_bin,
+        )
 
     concat_list_path = session_staging_dir / "concat_list.txt"
     _write_concat_list(staged_files, concat_list_path)
@@ -340,4 +401,6 @@ def ingest_and_stitch(
         stitched_video=stitched_video,
         media_info=media_info,
         used_stream_copy=used_stream_copy,
+        camera_profile=camera_profile,
+        offload_records=offload_records,
     )

@@ -17,6 +17,9 @@
     branding: {},
     settings: {},
     output_dir: "",
+    dit_report_path: "",
+    camera_profile: null,
+    dit_verified_count: 0,
     activeMediaPath: "",
     activeClipIndex: -1,
     totalDurationHint: 120,
@@ -200,11 +203,52 @@
   player.addEventListener("pause", updatePlayButtonIcon);
   player.addEventListener("timeupdate", () => {
     $("timecodeDisplay").textContent = fmtTime(player.currentTime);
+    updateMonitorTimecodeText(player.currentTime);
     if (player.duration > 0) {
       const pct = Math.min(100, Math.max(0, (player.currentTime / player.duration) * 100));
       $("timelinePlayhead").style.left = `${pct}%`;
     }
   });
+
+  function fmtSmpte(sec, fps = 30) {
+    const s = Math.max(0, Number(sec) || 0);
+    const totalFrames = Math.floor(s * fps);
+    const ff = totalFrames % fps;
+    const totSec = Math.floor(totalFrames / fps);
+    const ss = totSec % 60;
+    const mm = Math.floor(totSec / 60) % 60;
+    const hh = Math.floor(totSec / 3600) % 24;
+    return [hh, mm, ss, ff].map((n) => String(n).padStart(2, "0")).join(":");
+  }
+
+  function updateMonitorTimecodeText(sec) {
+    const tcEl = $("monitorTimecodeHud");
+    if (tcEl && !tcEl.classList.contains("hidden")) {
+      tcEl.textContent = fmtSmpte(sec, 30);
+    }
+  }
+
+  function refreshDailiesPreviewHud() {
+    const wmEl = $("monitorWatermarkHud");
+    const tcEl = $("monitorTimecodeHud");
+    const wmOn = $("brandingWmToggle").checked;
+    const tcOn = $("brandingTcToggle").checked;
+
+    if (wmOn && $("brandingWmText").value.trim()) {
+      wmEl.textContent = $("brandingWmText").value.trim();
+      wmEl.style.color = `rgba(255, 255, 255, ${Number($("brandingWmOpacity").value || 0.28)})`;
+      wmEl.className = `monitor-watermark pos-${$("brandingWmPos").value || "center"}`;
+    } else {
+      wmEl.className = "monitor-watermark hidden";
+    }
+
+    if (tcOn) {
+      tcEl.className = `monitor-tc-hud pos-${$("brandingTcPos").value || "bottom_center"}`;
+      updateMonitorTimecodeText(player.currentTime || 0);
+    } else {
+      tcEl.className = "monitor-tc-hud hidden";
+    }
+  }
 
   $("btnPlayPause").addEventListener("click", () => {
     if (!player.src) return;
@@ -273,14 +317,29 @@
     $("railMediaCount").textContent = String(videos.length);
 
     if (src) {
+      const cam = src.camera_profile || state.camera_profile;
       $("headerSourceLabel").textContent = `${src.label} • ${videos.length} Video (${src.total_mb} MB)`;
       $("usbDriveName").textContent = `${src.label}  (${src.path})`;
       $("usbDriveMeta").textContent = `Serial: ${src.serial} • ${videos.length} video • ${src.total_mb} MB`;
+      const badges = [];
+      if (cam && cam.brand) {
+        badges.push(`<span class="tag cyan">🎥 ${escapeHtml(cam.brand)}</span>`);
+        if (cam.suggested_color_space) {
+          badges.push(`<span class="tag">${escapeHtml(cam.suggested_color_space)}</span>`);
+        }
+      }
+      if (state.dit_verified_count > 0) {
+        badges.push(`<span class="tag ok">🛡️ ${state.dit_verified_count}/${videos.length} SHA-256 Verified</span>`);
+      }
+      $("ditBadgeRow").innerHTML = badges.join("");
     } else {
-      $("headerSourceLabel").textContent = "Siap — Colokkan Flashdisk USB";
-      $("usbDriveName").textContent = "Menunggu Flashdisk USB...";
-      $("usbDriveMeta").textContent = "Colok flashdisk ke laptop untuk auto-detect video";
+      $("headerSourceLabel").textContent = "Siap — Colokkan Kartu Kamera / USB";
+      $("usbDriveName").textContent = "Menunggu Kartu Kamera / USB...";
+      $("usbDriveMeta").textContent = "Colok SD/CFexpress/USB — auto-detect kamera & checksum SHA-256";
+      $("ditBadgeRow").innerHTML = "";
     }
+
+    $("btnOpenDitReport").classList.toggle("hidden", !state.dit_report_path);
 
     const emptyEl = $("mediaEmptyState");
     const gridEl = $("mediaGrid");
@@ -308,19 +367,22 @@
             ? "Gagal"
             : "Siap";
         const isSel = state.activeMediaPath === v.path ? "selected" : "";
+        const roleTag = v.camera_role || "CAM_A";
+        const verMark = v.verified ? "🛡️ " : "";
         return `
           <div class="media-card ${isSel}" data-raw-path="${escapeHtml(v.path)}">
             <div class="media-thumb">
               <span class="media-idx">#${String(v.index).padStart(2, "0")}</span>
               <span class="media-ext">${escapeHtml(v.ext.replace(".", ""))}</span>
               <div class="media-thumb-play">▶</div>
+              <span class="media-role-pill">${escapeHtml(roleTag)}</span>
               <span class="media-size">${v.size_mb} MB</span>
             </div>
             <div class="media-body">
               <div class="media-name" title="${escapeHtml(v.name)}">${escapeHtml(v.name)}</div>
               <div class="media-sub">
                 <span>${escapeHtml(v.created_at.slice(11, 19) || v.created_at)}</span>
-                <span class="status-dot-tag ${v.status}">${statusLabel}</span>
+                <span class="status-dot-tag ${v.status}">${verMark}${statusLabel}</span>
               </div>
             </div>
           </div>`;
@@ -422,11 +484,12 @@
   }
 
   function updateInspectorRaw(vid) {
-    $("inspectorTag").textContent = "RAW MEDIA";
+    $("inspectorTag").textContent = vid.camera_role || "RAW MEDIA";
     $("inspectorDetails").innerHTML = `
       <div class="inspector-kv"><span>File</span><span>${escapeHtml(vid.name)}</span></div>
-      <div class="inspector-kv"><span>Format</span><span>${escapeHtml(vid.ext.toUpperCase())}</span></div>
-      <div class="inspector-kv"><span>Ukuran</span><span>${vid.size_mb} MB</span></div>
+      <div class="inspector-kv"><span>Kamera</span><span>${escapeHtml(vid.camera_brand || "Generic")} (${escapeHtml(vid.camera_role || "CAM_A")})</span></div>
+      <div class="inspector-kv"><span>Format</span><span>${escapeHtml(vid.ext.toUpperCase())} • ${vid.size_mb} MB</span></div>
+      <div class="inspector-kv"><span>DIT Checksum</span><span>${vid.verified ? "🛡️ VERIFIED (" + escapeHtml(vid.checksum || "SHA-256") + "…)" : "Menunggu offload"}</span></div>
       <div class="inspector-kv"><span>Dibuat</span><span>${escapeHtml(vid.created_at)}</span></div>
     `;
   }
@@ -651,7 +714,30 @@
     $("brandingVeoModel").value = b.veo_model || "veo-3.0-generate-001";
     $("brandingVeoPerClip").checked = Boolean(b.veo_per_clip);
 
+    // DIT 3D LUT & Dailies Security controls
+    $("brandingLutToggle").checked = Boolean(b.enable_lut);
+    const luts = b.available_luts || [];
+    const lutSel = $("brandingLutSelect");
+    lutSel.innerHTML = luts.length
+      ? luts
+          .map((l) => `<option value="${escapeHtml(l.path)}">${escapeHtml(l.name)}</option>`)
+          .join("")
+      : `<option value="">(Belum ada file .cube di assets/luts/)</option>`;
+    if (b.lut_path) {
+      lutSel.value = b.lut_path;
+    }
+
+    $("brandingTcToggle").checked = Boolean(b.enable_timecode_burnin);
+    $("brandingTcPos").value = b.timecode_position || "bottom_center";
+    $("brandingWmToggle").checked = Boolean(b.enable_watermark);
+    $("brandingWmText").value = b.watermark_text || "CONFIDENTIAL — ONGOJISIN STUDIO — CLIENT REVIEW";
+    const wmOp = Number(b.watermark_opacity || 0.28);
+    $("brandingWmOpacity").value = String(wmOp);
+    $("brandingWmOpacityVal").textContent = `${Math.round(wmOp * 100)}%`;
+    $("brandingWmPos").value = b.watermark_position || "center";
+
     refreshOverlayCanvas();
+    refreshDailiesPreviewHud();
     renderTimeline();
   }
 
@@ -666,6 +752,18 @@
     $("setEncoder").value = s.video_encoder || "auto";
     $("setDedupeMode").value = s.dedupe_mode || "content_and_serial";
     $("setCleanupStaging").checked = s.cleanup_staging !== false;
+
+    $("setDitChecksum").checked = s.enable_dit_checksum !== false;
+    $("setDitReport").checked = s.generate_dit_report !== false;
+    $("setDitArchiveDir").value = s.dit_archive_dir || "";
+
+    $("setCloudSyncDir").value = s.cloud_sync_dir || "";
+    $("setTgToken").value = s.telegram_bot_token || "";
+    $("setTgChatId").value = s.telegram_chat_id || "";
+    $("setTgSendReport").checked = s.telegram_send_report !== false;
+    $("setWebhookUrl").value = s.webhook_url || "";
+    $("setWaToken").value = s.whatsapp_fonnte_token || "";
+    $("setWaTarget").value = s.whatsapp_target || "";
   }
 
   // Drag & drop + click uploaders for Branding Assets
@@ -705,11 +803,23 @@
     }
     state.branding = data.branding;
     renderBrandingUI();
-    showToast(`Aset ${kind === "overlay" ? "Overlay Nano Banana" : "Intro"} berhasil dipasang!`, "ok");
+    const labelMap = { overlay: "Overlay Nano Banana", intro: "Intro Default", lut: "3D LUT (.cube)" };
+    showToast(`Aset ${labelMap[kind] || kind} berhasil dipasang!`, "ok");
   }
 
   setupAssetDropzone("overlayDropzone", "overlayFileInput", "overlay");
   setupAssetDropzone("introDropzone", "introFileInput", "intro");
+  setupAssetDropzone("lutDropzone", "lutFileInput", "lut");
+
+  // Live preview bindings for Dailies Timecode & Watermark HUD
+  ["brandingTcToggle", "brandingTcPos", "brandingWmToggle", "brandingWmPos"].forEach((id) => {
+    $(id).addEventListener("change", refreshDailiesPreviewHud);
+  });
+  $("brandingWmText").addEventListener("input", refreshDailiesPreviewHud);
+  $("brandingWmOpacity").addEventListener("input", (e) => {
+    $("brandingWmOpacityVal").textContent = `${Math.round(Number(e.target.value) * 100)}%`;
+    refreshDailiesPreviewHud();
+  });
 
   // Password eye toggles
   document.querySelectorAll("[data-toggle-pw]").forEach((btn) => {
@@ -751,9 +861,14 @@
             <span class="hist-id">${escapeHtml(s.session_id)}</span>
             <span class="tag ${s.status === "completed" ? "ok" : "warn"}">${escapeHtml(s.status)}</span>
           </div>
-          <div class="hist-meta">USB: ${escapeHtml(s.device_label)} • ${s.video_count} raw → ${s.clip_count} .mov • ${escapeHtml(s.ai_provider_used || "-")}</div>
+          <div class="hist-meta">${escapeHtml(s.camera_profile || s.device_label)} • ${s.video_count} raw (${s.dit_verified_count || 0} verified) → ${s.clip_count} .mov</div>
           <div class="btn-row-gap" style="margin-top:4px">
-            <button class="btn-mini" data-open-dir="${escapeHtml(s.output_dir)}">📂 Buka Folder</button>
+            <button class="btn-mini" data-open-dir="${escapeHtml(s.output_dir)}">📂 Folder</button>
+            ${
+              s.dit_report_path
+                ? `<button class="btn-mini" data-open-dir="${escapeHtml(s.dit_report_path)}">📄 DIT Report</button>`
+                : ""
+            }
           </div>
         </div>`
       )
@@ -834,23 +949,47 @@
     loadVideoInMonitor(b.intro_path, `Intro Default — ${b.intro_name}`, "INTRO PREVIEW");
   });
 
+  $("btnOpenDitReport").addEventListener("click", () => {
+    if (state.dit_report_path) {
+      apiPost("/api/open-path", { path: state.dit_report_path });
+    }
+  });
+
   $("btnSaveBranding").addEventListener("click", async () => {
     const payload = {
       overlay_chromakey: $("brandingChromakeySelect").value,
       enable_veo_intro: $("brandingVeoToggle").checked,
       veo_model: $("brandingVeoModel").value.trim(),
       veo_per_clip: $("brandingVeoPerClip").checked,
+      enable_lut: $("brandingLutToggle").checked,
+      lut_path: $("brandingLutSelect").value,
+      enable_timecode_burnin: $("brandingTcToggle").checked,
+      timecode_position: $("brandingTcPos").value,
+      enable_watermark: $("brandingWmToggle").checked,
+      watermark_text: $("brandingWmText").value.trim(),
+      watermark_opacity: Number($("brandingWmOpacity").value || 0.28),
+      watermark_position: $("brandingWmPos").value,
     };
     const { ok, data } = await apiPost("/api/settings", payload);
     if (ok) {
       state.branding = data.branding;
       state.settings = data.settings;
       renderBrandingUI();
-      showToast("Pengaturan Branding tersimpan ke .env!", "ok");
+      showToast("Pengaturan Branding, LUT & Dailies Security tersimpan ke .env!", "ok");
     }
   });
 
-  $("btnSaveSettings").addEventListener("click", async () => {
+  $("btnPickArchiveDir").addEventListener("click", async () => {
+    const { data } = await apiPost("/api/settings/pick-dir", { title: "Pilih Folder Dual-Copy Raw Archive" });
+    if (!data.cancelled && data.path) $("setDitArchiveDir").value = data.path;
+  });
+
+  $("btnPickCloudDir").addEventListener("click", async () => {
+    const { data } = await apiPost("/api/settings/pick-dir", { title: "Pilih Folder Cloud Sync (Google Drive / NAS)" });
+    if (!data.cancelled && data.path) $("setCloudSyncDir").value = data.path;
+  });
+
+  async function saveSettingsToServer(silent = false) {
     const payload = {
       ai_provider: $("setAiProvider").value,
       gemini_api_key: $("setGeminiKey").value.trim(),
@@ -861,14 +1000,42 @@
       video_encoder: $("setEncoder").value,
       dedupe_mode: $("setDedupeMode").value,
       cleanup_staging: $("setCleanupStaging").checked,
+      enable_dit_checksum: $("setDitChecksum").checked,
+      generate_dit_report: $("setDitReport").checked,
+      dit_archive_dir: $("setDitArchiveDir").value.trim(),
+      cloud_sync_dir: $("setCloudSyncDir").value.trim(),
+      telegram_bot_token: $("setTgToken").value.trim(),
+      telegram_chat_id: $("setTgChatId").value.trim(),
+      telegram_send_report: $("setTgSendReport").checked,
+      webhook_url: $("setWebhookUrl").value.trim(),
+      whatsapp_fonnte_token: $("setWaToken").value.trim(),
+      whatsapp_target: $("setWaTarget").value.trim(),
     };
     const { ok, data } = await apiPost("/api/settings", payload);
     if (ok) {
       state.settings = data.settings;
       state.branding = data.branding;
-      showToast("Pengaturan disimpan ke .env & langsung aktif!", "ok");
+      if (!silent) showToast("Pengaturan DIT & Delivery disimpan ke .env & langsung aktif!", "ok");
     }
+    return ok;
+  }
+
+  $("btnTestNotify").addEventListener("click", async () => {
+    await saveSettingsToServer(true);
+    showToast("Mengirim test notifikasi...", "cyan");
+    const { data } = await apiPost("/api/notify/test");
+    const chans = data.channels || [];
+    if (!chans.length) {
+      showToast("Isi minimal 1 kanal (Cloud Sync / Telegram / Webhook / WhatsApp) terlebih dahulu.", "warn");
+      return;
+    }
+    const okList = chans.filter((c) => c.ok).map((c) => c.channel);
+    const failList = chans.filter((c) => !c.ok).map((c) => `${c.channel}: ${c.detail}`);
+    if (okList.length) showToast(`Berhasil kirim test ke: ${okList.join(", ")}`, "ok", 5000);
+    if (failList.length) showToast(`Gagal: ${failList.join(" | ")}`, "err", 6500);
   });
+
+  $("btnSaveSettings").addEventListener("click", () => saveSettingsToServer(false));
 
   $("btnRefreshHistory").addEventListener("click", loadHistoryAndDiagnostics);
   $("btnClearLog").addEventListener("click", () => {
@@ -954,7 +1121,28 @@
       } else if (pe.kind === "stage_update") {
         const currentStages = readCurrentStageMap();
         if (pe.stage >= 1 && pe.stage <= 4) currentStages[String(pe.stage)] = pe.state || "running";
+        if (pe.stage === 1 && pe.state === "done" && pe.data) {
+          if (pe.data.camera_profile) state.camera_profile = pe.data.camera_profile;
+          if (typeof pe.data.dit_verified_count === "number") state.dit_verified_count = pe.data.dit_verified_count;
+          const offloads = pe.data.offload_records || [];
+          const bySrc = Object.fromEntries(offloads.map((o) => [o.source_file, o]));
+          state.raw_videos.forEach((rv) => {
+            const m = bySrc[rv.path];
+            if (m) {
+              rv.verified = Boolean(m.verified);
+              rv.checksum = String(m.source_checksum || "").slice(0, 16);
+              rv.camera_role = m.camera_role || rv.camera_role;
+            }
+          });
+          renderMediaBin();
+        }
         renderStages(currentStages, pe.progress, pe.message);
+      } else if (pe.kind === "dit_report_ready") {
+        state.dit_report_path = (pe.data && pe.data.dit_report_path) || "";
+        renderMediaBin();
+        showToast("📄 DIT Offload Report HTML siap dibuka!", "ok");
+      } else if (pe.kind === "delivery_completed") {
+        showToast(`📡 ${pe.message}`, "cyan", 5500);
       } else if (pe.kind === "highlights_ready") {
         const currentStages = readCurrentStageMap();
         currentStages["2"] = "done";
@@ -980,6 +1168,7 @@
         }
       } else if (pe.kind === "session_completed") {
         state.raw_videos.forEach((v) => (v.status = "done"));
+        if (pe.data && pe.data.dit_report_path) state.dit_report_path = pe.data.dit_report_path;
         renderMediaBin();
         renderStages({ "1": "done", "2": "done", "3": "done", "4": "done" }, 100, pe.message);
         appendConsoleLog("SUCCESS", `🎉 ${pe.message}`);

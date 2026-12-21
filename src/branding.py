@@ -24,7 +24,7 @@ logger = get_logger(__name__)
 
 @dataclass
 class BrandingPlan:
-    """Resolved branding assets for a single rendered clip."""
+    """Resolved branding, color LUT, and dailies security plan for a rendered clip."""
 
     intro_path: Optional[Path]
     intro_source: str  # "veo" | "default_asset" | "none"
@@ -33,6 +33,14 @@ class BrandingPlan:
     chromakey_color: str
     chromakey_similarity: float
     chromakey_blend: float
+    lut_path: Optional[Path] = None
+    lut_interp: str = "tetrahedral"
+    enable_timecode_burnin: bool = False
+    timecode_position: str = "bottom_center"
+    enable_watermark: bool = False
+    watermark_text: str = ""
+    watermark_opacity: float = 0.28
+    watermark_position: str = "center"
 
 
 def resolve_overlay_asset(config: AppConfig) -> Optional[Path]:
@@ -59,6 +67,22 @@ def resolve_default_intro(config: AppConfig) -> Optional[Path]:
     for candidate in candidates:
         if candidate and candidate.exists() and candidate.is_file() and candidate.stat().st_size > 0:
             return candidate
+    return None
+
+
+def resolve_lut_asset(config: AppConfig) -> Optional[Path]:
+    """Locate the active `.cube` 3D LUT when `enable_lut` is enabled."""
+    if not config.enable_lut:
+        return None
+    if config.lut_path and config.lut_path.strip():
+        candidate = config.resolve_path(config.lut_path.strip())
+        if candidate.exists() and candidate.is_file() and candidate.suffix.lower() == ".cube":
+            return candidate
+    # Fallback to first `.cube` file inside `./assets/luts/`
+    if config.luts_dir.exists():
+        for item in sorted(config.luts_dir.iterdir(), key=lambda p: p.name.lower()):
+            if item.is_file() and item.suffix.lower() == ".cube" and item.stat().st_size > 0:
+                return item
     return None
 
 
@@ -261,6 +285,7 @@ class BrandingManager:
             else False
         )
         self.default_intro_path = resolve_default_intro(config)
+        self.lut_path = resolve_lut_asset(config)
         self._session_veo_intro: Optional[Path] = None
         self._session_veo_attempted: bool = False
         self._clip_veo_cache: Dict[int, Optional[Path]] = {}
@@ -285,6 +310,13 @@ class BrandingManager:
                 "[Stage 3] No default intro found in %s (add intro.mp4 or enable Veo).",
                 config.assets_dir,
             )
+
+        if self.lut_path:
+            logger.info("[Stage 3 / DIT] 3D LUT active: %s (interp=%s)", self.lut_path.name, config.lut_interp)
+        if config.enable_timecode_burnin:
+            logger.info("[Stage 3 / DIT] Timecode burn-in enabled (pos=%s)", config.timecode_position)
+        if config.enable_watermark and config.watermark_text:
+            logger.info("[Stage 3 / DIT] Dailies watermark enabled (%r, opacity=%.2f)", config.watermark_text, config.watermark_opacity)
 
     def resolve_for_clip(
         self,
@@ -339,4 +371,12 @@ class BrandingManager:
             chromakey_color=self.config.overlay_chromakey_color,
             chromakey_similarity=self.config.overlay_chromakey_similarity,
             chromakey_blend=self.config.overlay_chromakey_blend,
+            lut_path=self.lut_path,
+            lut_interp=self.config.lut_interp,
+            enable_timecode_burnin=self.config.enable_timecode_burnin,
+            timecode_position=self.config.timecode_position,
+            enable_watermark=self.config.enable_watermark,
+            watermark_text=self.config.watermark_text,
+            watermark_opacity=self.config.watermark_opacity,
+            watermark_position=self.config.watermark_position,
         )

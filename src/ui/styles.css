@@ -1027,6 +1027,80 @@ html, body {
   object-fit: fill;
 }
 
+/* DIT Camera Profile Badges & Live Dailies Security Preview HUD */
+.dit-badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 5px;
+}
+.media-role-pill {
+  position: absolute;
+  bottom: 5px;
+  left: 6px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.4px;
+  background: rgba(16, 185, 129, 0.85);
+  color: #031a12;
+}
+.monitor-watermark {
+  position: absolute;
+  pointer-events: none;
+  font-weight: 700;
+  font-size: 16px;
+  letter-spacing: 1.4px;
+  color: rgba(255, 255, 255, 0.28);
+  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
+  white-space: nowrap;
+  z-index: 6;
+}
+.monitor-watermark.pos-center {
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+}
+.monitor-watermark.pos-top_right {
+  top: 16px;
+  right: 18px;
+}
+.monitor-watermark.pos-bottom_left {
+  bottom: 16px;
+  left: 18px;
+}
+.monitor-tc-hud {
+  position: absolute;
+  pointer-events: none;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.94);
+  background: rgba(0, 0, 0, 0.62);
+  padding: 3px 9px;
+  border-radius: 4px;
+  letter-spacing: 1px;
+  z-index: 7;
+}
+.monitor-tc-hud.pos-bottom_center {
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+.monitor-tc-hud.pos-bottom_right {
+  bottom: 14px;
+  right: 16px;
+}
+.monitor-tc-hud.pos-top_right {
+  top: 14px;
+  right: 16px;
+}
+.monitor-tc-hud.pos-top_left {
+  top: 14px;
+  left: 16px;
+}
+
 .monitor-empty {
   position: absolute;
   inset: 0;

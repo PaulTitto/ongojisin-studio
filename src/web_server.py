@@ -29,12 +29,20 @@ from src import __app_name__, __version__
 from src.branding import (
     detect_overlay_needs_chromakey,
     resolve_default_intro,
+    resolve_lut_asset,
     resolve_overlay_asset,
 )
 from src.config import AppConfig
 from src.database import HistoryDB
+from src.dit_offload import (
+    classify_file_camera_role,
+    detect_camera_card,
+    ensure_starter_cinematic_lut,
+    list_available_luts,
+)
 from src.ingest_stitcher import discover_video_files
 from src.logger import LOGGER_NAME, get_logger, setup_logging
+from src.notifier import send_test_notification
 from src.pipeline import AutoClipPipeline, PipelineEvent
 from src.usb_watcher import USBDevice, USBWatcher, list_connected_usb_drives
 from src.utils import (
@@ -156,6 +164,7 @@ class StudioController:
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self.config.ensure_directories()
+        ensure_starter_cinematic_lut(self.config.luts_dir)
         setup_logging(self.config.logs_dir, level=self.config.log_level)
         self.db = HistoryDB(self.config.db_path)
 
@@ -188,6 +197,9 @@ class StudioController:
             "rendered_clips": [],
             "session_id": "",
             "output_dir": str(self.config.output_dir),
+            "dit_report_path": "",
+            "camera_profile": None,
+            "dit_verified_count": 0,
             "ai_provider_used": "",
             "encoder_used": "",
             "logs": [],
@@ -304,7 +316,17 @@ class StudioController:
         videos: List[Path],
         auto_triggered: bool = False,
     ) -> Dict[str, Any]:
-        serialized_videos = [_serialize_video_file(v, i) for i, v in enumerate(videos, start=1)]
+        camera_profile = detect_camera_card(mount_path, videos)
+        serialized_videos = []
+        for i, v in enumerate(videos, start=1):
+            entry = _serialize_video_file(v, i)
+            cam_brand, cam_role = classify_file_camera_role(v, camera_profile)
+            entry["camera_brand"] = cam_brand
+            entry["camera_role"] = cam_role
+            entry["verified"] = False
+            entry["checksum"] = ""
+            serialized_videos.append(entry)
+
         total_mb = round(sum(v["size_mb"] for v in serialized_videos), 2)
         source_obj = {
             "path": str(mount_path),
@@ -313,17 +335,21 @@ class StudioController:
             "video_count": len(serialized_videos),
             "total_mb": total_mb,
             "auto_triggered": auto_triggered,
+            "camera_profile": camera_profile.to_dict(),
         }
         with self._lock:
             self._state["source"] = source_obj
+            self._state["camera_profile"] = camera_profile.to_dict()
+            self._state["dit_verified_count"] = 0
             self._state["raw_videos"] = serialized_videos
             self._state["status_text"] = (
-                f"Terdeteksi {len(serialized_videos)} video di {label} ({mount_path})"
+                f"Terdeteksi {len(serialized_videos)} video • {camera_profile.display_label} ({mount_path})"
             )
         self._broadcast(
             {
                 "type": "usb_populated",
                 "source": source_obj,
+                "camera_profile": camera_profile.to_dict(),
                 "raw_videos": serialized_videos,
             }
         )
@@ -480,6 +506,22 @@ class StudioController:
             elif ev.kind == "stage_update":
                 if 1 <= ev.stage <= 4:
                     self._state["stages"][str(ev.stage)] = ev.state or "running"
+                if ev.stage == 1 and ev.state == "done":
+                    if ev.data.get("camera_profile"):
+                        self._state["camera_profile"] = ev.data["camera_profile"]
+                    if "dit_verified_count" in ev.data:
+                        self._state["dit_verified_count"] = int(ev.data["dit_verified_count"])
+                    offloads = ev.data.get("offload_records") or []
+                    by_src = {o.get("source_file"): o for o in offloads}
+                    for rv in self._state["raw_videos"]:
+                        match = by_src.get(rv.get("path"))
+                        if match:
+                            rv["verified"] = bool(match.get("verified"))
+                            rv["checksum"] = str(match.get("source_checksum", ""))[:16]
+                            rv["camera_role"] = match.get("camera_role", rv.get("camera_role", "CAM_A"))
+
+            elif ev.kind == "dit_report_ready":
+                self._state["dit_report_path"] = str(ev.data.get("dit_report_path", ""))
 
             elif ev.kind == "highlights_ready":
                 self._state["stages"]["2"] = "done"
@@ -493,6 +535,8 @@ class StudioController:
             elif ev.kind == "session_completed":
                 self._state["stages"] = {"1": "done", "2": "done", "3": "done", "4": "done"}
                 self._state["progress"] = 100.0
+                if ev.data.get("dit_report_path"):
+                    self._state["dit_report_path"] = str(ev.data["dit_report_path"])
                 for rv in self._state["raw_videos"]:
                     rv["status"] = "done"
 
@@ -528,6 +572,11 @@ class StudioController:
             else False
         )
         intro = resolve_default_intro(self.config)
+        active_lut = resolve_lut_asset(self.config)
+        available_luts = [
+            {"name": p.name, "path": str(p)}
+            for p in list_available_luts(self.config.luts_dir)
+        ]
         return {
             "overlay_path": str(overlay) if overlay else "",
             "overlay_name": overlay.name if overlay else "",
@@ -545,6 +594,17 @@ class StudioController:
             "veo_model": self.config.veo_model,
             "veo_duration_seconds": self.config.veo_duration_seconds,
             "veo_per_clip": self.config.veo_per_clip,
+            "enable_lut": self.config.enable_lut,
+            "lut_path": str(active_lut) if active_lut else self.config.lut_path,
+            "lut_name": active_lut.name if active_lut else "",
+            "lut_interp": self.config.lut_interp,
+            "available_luts": available_luts,
+            "enable_timecode_burnin": self.config.enable_timecode_burnin,
+            "timecode_position": self.config.timecode_position,
+            "enable_watermark": self.config.enable_watermark,
+            "watermark_text": self.config.watermark_text,
+            "watermark_opacity": self.config.watermark_opacity,
+            "watermark_position": self.config.watermark_position,
         }
 
     def get_settings_dict(self) -> Dict[str, Any]:
@@ -569,6 +629,26 @@ class StudioController:
             "veo_per_clip": self.config.veo_per_clip,
             "min_highlights": self.config.min_highlights,
             "max_highlights": self.config.max_highlights,
+            "enable_dit_checksum": self.config.enable_dit_checksum,
+            "dit_checksum_algo": self.config.dit_checksum_algo,
+            "dit_archive_dir": self.config.dit_archive_dir,
+            "generate_dit_report": self.config.generate_dit_report,
+            "enable_lut": self.config.enable_lut,
+            "lut_path": self.config.lut_path,
+            "lut_interp": self.config.lut_interp,
+            "enable_timecode_burnin": self.config.enable_timecode_burnin,
+            "timecode_position": self.config.timecode_position,
+            "enable_watermark": self.config.enable_watermark,
+            "watermark_text": self.config.watermark_text,
+            "watermark_opacity": self.config.watermark_opacity,
+            "watermark_position": self.config.watermark_position,
+            "cloud_sync_dir": self.config.cloud_sync_dir,
+            "telegram_bot_token": self.config.telegram_bot_token,
+            "telegram_chat_id": self.config.telegram_chat_id,
+            "telegram_send_report": self.config.telegram_send_report,
+            "webhook_url": self.config.webhook_url,
+            "whatsapp_fonnte_token": self.config.whatsapp_fonnte_token,
+            "whatsapp_target": self.config.whatsapp_target,
         }
 
     def update_settings(self, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -609,6 +689,49 @@ class StudioController:
                 self.config.veo_model = str(data["veo_model"]).strip()
             if "veo_per_clip" in data:
                 self.config.veo_per_clip = bool(data["veo_per_clip"])
+            if "enable_dit_checksum" in data:
+                self.config.enable_dit_checksum = bool(data["enable_dit_checksum"])
+            if "dit_checksum_algo" in data and str(data["dit_checksum_algo"]).strip():
+                self.config.dit_checksum_algo = str(data["dit_checksum_algo"]).strip().lower()
+            if "dit_archive_dir" in data:
+                self.config.dit_archive_dir = str(data["dit_archive_dir"]).strip()
+            if "generate_dit_report" in data:
+                self.config.generate_dit_report = bool(data["generate_dit_report"])
+            if "enable_lut" in data:
+                self.config.enable_lut = bool(data["enable_lut"])
+            if "lut_path" in data:
+                self.config.lut_path = str(data["lut_path"]).strip()
+            if "lut_interp" in data and str(data["lut_interp"]).strip():
+                self.config.lut_interp = str(data["lut_interp"]).strip().lower()
+            if "enable_timecode_burnin" in data:
+                self.config.enable_timecode_burnin = bool(data["enable_timecode_burnin"])
+            if "timecode_position" in data and str(data["timecode_position"]).strip():
+                self.config.timecode_position = str(data["timecode_position"]).strip().lower()
+            if "enable_watermark" in data:
+                self.config.enable_watermark = bool(data["enable_watermark"])
+            if "watermark_text" in data:
+                self.config.watermark_text = str(data["watermark_text"]).strip()
+            if "watermark_opacity" in data:
+                try:
+                    self.config.watermark_opacity = min(1.0, max(0.05, float(data["watermark_opacity"])))
+                except (TypeError, ValueError):
+                    pass
+            if "watermark_position" in data and str(data["watermark_position"]).strip():
+                self.config.watermark_position = str(data["watermark_position"]).strip().lower()
+            if "cloud_sync_dir" in data:
+                self.config.cloud_sync_dir = str(data["cloud_sync_dir"]).strip()
+            if "telegram_bot_token" in data:
+                self.config.telegram_bot_token = str(data["telegram_bot_token"]).strip()
+            if "telegram_chat_id" in data:
+                self.config.telegram_chat_id = str(data["telegram_chat_id"]).strip()
+            if "telegram_send_report" in data:
+                self.config.telegram_send_report = bool(data["telegram_send_report"])
+            if "webhook_url" in data:
+                self.config.webhook_url = str(data["webhook_url"]).strip()
+            if "whatsapp_fonnte_token" in data:
+                self.config.whatsapp_fonnte_token = str(data["whatsapp_fonnte_token"]).strip()
+            if "whatsapp_target" in data:
+                self.config.whatsapp_target = str(data["whatsapp_target"]).strip()
 
             saved_path = self.config.save_to_env_file()
         branding = self.get_branding_info()
@@ -627,6 +750,15 @@ class StudioController:
             dst = self.config.assets_dir / f"intro{ext}"
             dst.write_bytes(raw_bytes)
             self.config.default_intro_path = dst
+        elif kind == "lut":
+            self.config.luts_dir.mkdir(parents=True, exist_ok=True)
+            safe_name = Path(filename).name
+            if not safe_name.lower().endswith(".cube"):
+                safe_name = f"{Path(safe_name).stem}.cube"
+            dst = self.config.luts_dir / safe_name
+            dst.write_bytes(raw_bytes)
+            self.config.lut_path = str(dst)
+            self.config.enable_lut = True
         else:
             raise ValueError(f"Unsupported asset kind: {kind}")
 
@@ -657,6 +789,9 @@ class StudioController:
                     "encoder_used": s.encoder_used,
                     "created_at": s.created_at,
                     "completed_at": s.completed_at,
+                    "camera_profile": s.camera_profile,
+                    "dit_verified_count": s.dit_verified_count,
+                    "dit_report_path": s.dit_report_path,
                     "output_dir": str(self.config.output_dir / s.session_id),
                     "clips": clips,
                 }
@@ -974,6 +1109,18 @@ def _build_handler_class(controller: StudioController):
                     body = self._read_json_body()
                     res = controller.update_settings(body)
                     return self._send_json(res)
+
+                if path == "/api/settings/pick-dir":
+                    body = self._read_json_body()
+                    title = str(body.get("title") or "Pilih Folder Tujuan")
+                    chosen = _pick_folder_native(title=title)
+                    if not chosen:
+                        return self._send_json({"cancelled": True})
+                    return self._send_json({"cancelled": False, "path": chosen})
+
+                if path == "/api/notify/test":
+                    res = send_test_notification(controller.config)
+                    return self._send_json(res.to_dict())
 
                 if path == "/api/assets/upload":
                     kind = (qs.get("kind") or ["overlay"])[0]

@@ -33,6 +33,9 @@ class SessionRecord:
     created_at: str
     completed_at: Optional[str]
     error_message: Optional[str]
+    camera_profile: str = ""
+    dit_verified_count: int = 0
+    dit_report_path: str = ""
 
 
 class HistoryDB:
@@ -103,8 +106,40 @@ class HistoryDB:
 
                 CREATE INDEX IF NOT EXISTS idx_clips_session
                     ON clips(session_id);
+
+                CREATE TABLE IF NOT EXISTS dit_offloads (
+                    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id       TEXT NOT NULL,
+                    source_file      TEXT NOT NULL,
+                    dest_file        TEXT NOT NULL,
+                    archive_file     TEXT NOT NULL DEFAULT '',
+                    camera_brand     TEXT NOT NULL DEFAULT '',
+                    camera_role      TEXT NOT NULL DEFAULT 'CAM_A',
+                    file_size_bytes  INTEGER NOT NULL DEFAULT 0,
+                    source_checksum  TEXT NOT NULL DEFAULT '',
+                    dest_checksum    TEXT NOT NULL DEFAULT '',
+                    checksum_algo    TEXT NOT NULL DEFAULT 'sha256',
+                    verified         INTEGER NOT NULL DEFAULT 0,
+                    created_at       TEXT NOT NULL,
+                    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_dit_offloads_session
+                    ON dit_offloads(session_id);
                 """
             )
+            # Safe schema migration for existing history.db files
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(sessions)").fetchall()
+            }
+            for col_name, col_def in (
+                ("camera_profile", "TEXT NOT NULL DEFAULT ''"),
+                ("dit_verified_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("dit_report_path", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in existing_cols:
+                    conn.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_def}")
 
     def is_processed(
         self,
@@ -170,6 +205,9 @@ class HistoryDB:
         video_count: Optional[int] = None,
         ai_provider_used: Optional[str] = None,
         encoder_used: Optional[str] = None,
+        camera_profile: Optional[str] = None,
+        dit_verified_count: Optional[int] = None,
+        dit_report_path: Optional[str] = None,
     ) -> None:
         updates = []
         params: List[object] = []
@@ -182,6 +220,15 @@ class HistoryDB:
         if encoder_used is not None:
             updates.append("encoder_used = ?")
             params.append(encoder_used)
+        if camera_profile is not None:
+            updates.append("camera_profile = ?")
+            params.append(camera_profile)
+        if dit_verified_count is not None:
+            updates.append("dit_verified_count = ?")
+            params.append(int(dit_verified_count))
+        if dit_report_path is not None:
+            updates.append("dit_report_path = ?")
+            params.append(dit_report_path)
         if not updates:
             return
         params.append(session_id)
@@ -190,6 +237,60 @@ class HistoryDB:
                 f"UPDATE sessions SET {', '.join(updates)} WHERE session_id = ?",
                 params,
             )
+
+    def record_dit_offload(
+        self,
+        *,
+        session_id: str,
+        source_file: Path | str,
+        dest_file: Path | str,
+        archive_file: Path | str = "",
+        camera_brand: str = "",
+        camera_role: str = "CAM_A",
+        file_size_bytes: int = 0,
+        source_checksum: str = "",
+        dest_checksum: str = "",
+        checksum_algo: str = "sha256",
+        verified: bool = True,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO dit_offloads (
+                    session_id, source_file, dest_file, archive_file,
+                    camera_brand, camera_role, file_size_bytes,
+                    source_checksum, dest_checksum, checksum_algo,
+                    verified, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    str(source_file),
+                    str(dest_file),
+                    str(archive_file) if archive_file else "",
+                    camera_brand,
+                    camera_role,
+                    int(file_size_bytes),
+                    source_checksum,
+                    dest_checksum,
+                    checksum_algo,
+                    1 if verified else 0,
+                    _utc_now_iso(),
+                ),
+            )
+
+    def get_session_offloads(self, session_id: str) -> List[Dict[str, object]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM dit_offloads
+                WHERE session_id = ?
+                ORDER BY id ASC
+                """,
+                (session_id,),
+            ).fetchall()
+            return [dict(row) for row in rows]
 
     def complete_session(
         self,
@@ -297,6 +398,9 @@ class HistoryDB:
                     created_at=row["created_at"],
                     completed_at=row["completed_at"],
                     error_message=row["error_message"],
+                    camera_profile=row["camera_profile"] if "camera_profile" in row.keys() else "",
+                    dit_verified_count=int(row["dit_verified_count"]) if "dit_verified_count" in row.keys() else 0,
+                    dit_report_path=row["dit_report_path"] if "dit_report_path" in row.keys() else "",
                 )
                 for row in rows
             ]

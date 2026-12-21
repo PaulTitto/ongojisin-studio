@@ -10,8 +10,8 @@
 [Colok Flashdisk USB]
         │
         ▼
-(1) Auto-Ingest & Stitching  ─── Windows WMI / Linux pyudev + SQLite (history.db)
-        │                        Salin .mkv/.mok/.mp4/.mov -> urut kronologis ->
+(1) DIT Offload Pro & Stitch ─── Auto-Detect Kartu Kamera (Sony/Canon/DJI/GoPro/BMD)
+        │                        Verifikasi Checksum SHA-256 anti-korup + Dual-Copy Archive
         │                        FFmpeg concat lossless (-f concat -safe 0 -c copy)
         ▼
 (2) AI Highlight Detection   ─── Ekstrak WAV 16kHz -> Transkrip lokal faster-whisper
@@ -19,15 +19,16 @@
         │                        Ollama lokal / Offline Audio Peak Detection)
         │                        -> 3–5 segmen JSON {title, start, end, promo_hook}
         ▼
-(3) Auto-Branding            ─── Overlay ./assets/overlay.png (Alpha PNG / #00FF00 Chromakey)
-        │                        Intro Google Veo 8 detik (google-genai) ATAU
-        │                        fallback otomatis ke ./assets/intro.mp4 / .mov
+(3) Branding & DIT Color     ─── 3D .cube LUT (S-Log3/C-Log -> Rec.709)
+        │                        Overlay Nano Banana (Alpha PNG / #00FF00 Chromakey)
+        │                        Intro Google Veo 8s / lokal + Timecode & Watermark Dailies
         ▼
-(4) Compositing & Render     ─── Trim + Chromakey Overlay + Prepend Intro
-        │                        Render GPU NVENC (fallback CPU libx264) ->
-        │                        ./output/<session_id>/<nomor>_<judul>.mov
+(4) Compositing & Render     ─── Trim + 3D LUT + Overlay + Timecode/Watermark + Intro
+        │                        Render GPU NVENC (fallback CPU libx264) -> `.mov`
+        │                        Cetak DIT Offload Report HTML (kontak-sheet & hash)
         ▼
-(5) Auto-Cleanup             ─── Hapus otomatis ./staging/<session_id>/ setelah sukses
+(5) Delivery & Auto-Cleanup  ─── Auto-Sync Cloud/NAS + Notifikasi Telegram / Webhook / WA
+                                 Hapus otomatis ./staging/<session_id>/ setelah sukses
 ```
 
 ---
@@ -54,7 +55,9 @@ Ongojisin Studio/
 │   ├── logger.py               # Logging konsol Rich + rotating file logs/ongojisin.log
 │   ├── database.py             # SQLite manager (history.db) anti-duplikasi USB
 │   ├── usb_watcher.py          # USB watcher (Windows WMI / Linux pyudev + polling fallback)
-│   ├── ingest_stitcher.py      # Salin mentah, urut kronologis, FFmpeg lossless concat
+│   ├── dit_offload.py          # DIT Offload Pro: deteksi kamera, SHA-256 checksum, DIT HTML Report, .cube LUT
+│   ├── notifier.py             # Auto-Delivery & Notifikasi: Cloud/NAS Sync, Telegram (+Report), Webhook, WhatsApp Fonnte
+│   ├── ingest_stitcher.py      # DIT verified offload, urut kronologis, FFmpeg lossless concat
 │   ├── transcriber.py          # Ekstrak WAV 16kHz + transkripsi lokal faster-whisper
 │   ├── ai_director.py          # Hybrid AI Highlight Director (Gemini / OpenAI / Ollama / Offline DSP)
 │   ├── branding.py             # Nano Banana overlay detector + Google Veo intro generator

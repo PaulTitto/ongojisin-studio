@@ -617,5 +617,189 @@ class TestStudioWebServerAndAPI(unittest.TestCase):
             server.stop()
 
 
+class TestDITOffloadProAndNotifier(unittest.TestCase):
+    """Tests camera card detection, SHA-256 bit verification, LUT/TC/Watermark filters, and Stage 5 delivery."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="ongojisin_dit_"))
+        self.config = AppConfig.load(base_dir=self.tmp)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_detect_camera_cards_and_roles(self) -> None:
+        from src.dit_offload import classify_file_camera_role, detect_camera_card
+
+        # Sony Cinema M4ROOT
+        sony_card = self.tmp / "sony_sd"
+        clip_sony = sony_card / "PRIVATE" / "M4ROOT" / "CLIP" / "C0001.MP4"
+        clip_sony.parent.mkdir(parents=True)
+        clip_sony.write_bytes(b"SONY" * 512)
+        (clip_sony.parent / "C0001M01.XML").write_text("<xml/>", encoding="utf-8")
+        prof_sony = detect_camera_card(sony_card, [clip_sony])
+        self.assertIn("Sony", prof_sony.brand)
+        self.assertEqual(prof_sony.default_role, "CAM_A")
+        self.assertEqual(prof_sony.sidecar_count, 1)
+
+        # DJI Drone
+        dji_card = self.tmp / "dji_sd"
+        clip_dji = dji_card / "DCIM" / "DJI_001" / "DJI_0042.MP4"
+        clip_dji.parent.mkdir(parents=True)
+        clip_dji.write_bytes(b"DJI" * 512)
+        prof_dji = detect_camera_card(dji_card, [clip_dji])
+        self.assertIn("DJI", prof_dji.brand)
+        self.assertEqual(prof_dji.default_role, "DRONE")
+        self.assertEqual(classify_file_camera_role(clip_dji, prof_sony)[1], "DRONE")
+
+        # GoPro
+        gp_card = self.tmp / "gopro_sd"
+        clip_gp = gp_card / "DCIM" / "100GOPRO" / "GX010123.MP4"
+        clip_gp.parent.mkdir(parents=True)
+        clip_gp.write_bytes(b"GP" * 512)
+        prof_gp = detect_camera_card(gp_card, [clip_gp])
+        self.assertIn("GoPro", prof_gp.brand)
+        self.assertEqual(prof_gp.default_role, "ACTION")
+
+    def test_verified_offload_copy_dual_archive_and_report(self) -> None:
+        from src.dit_offload import (
+            CameraCardProfile,
+            DITChecksumMismatchError,
+            generate_dit_offload_report,
+            verified_offload_copy,
+        )
+
+        src = self.tmp / "C0001.MP4"
+        src.write_bytes(b"CINEMA_RAW_PAYLOAD_123456" * 400)
+        dst = self.tmp / "staging" / "C0001.MP4"
+        arch = self.tmp / "archive" / "CAM_A" / "C0001.MP4"
+
+        rec = verified_offload_copy(
+            index=1,
+            src=src,
+            dst=dst,
+            algo="sha256",
+            verify=True,
+            archive_dst=arch,
+            camera_brand="Sony Cinema / Alpha",
+            camera_role="CAM_A",
+        )
+        self.assertTrue(rec.verified)
+        self.assertEqual(rec.source_checksum, rec.dest_checksum)
+        self.assertEqual(rec.source_checksum, rec.archive_checksum)
+        self.assertTrue(arch.exists())
+
+        html_path, manifest_path = generate_dit_offload_report(
+            session_id="20261221_SONY_TEST",
+            device_label="FX3_CARD_A",
+            device_serial="SONY999",
+            source_path=self.tmp,
+            output_dir=self.tmp / "out",
+            camera_profile=CameraCardProfile("Sony Cinema / Alpha", "PRIVATE/M4ROOT", "CAM_A", "S-Log3"),
+            offload_records=[rec],
+            lut_name="Ongojisin_Rec709_Cinematic.cube",
+            timecode_enabled=True,
+            watermark_text="CONFIDENTIAL",
+        )
+        self.assertTrue(html_path.exists())
+        self.assertTrue(manifest_path.exists())
+        html_body = html_path.read_text(encoding="utf-8")
+        self.assertIn("SAFE TO FORMAT CAMERA CARD", html_body)
+        self.assertIn(rec.source_checksum[:24], html_body)
+
+        # Simulate bit corruption mismatch -> must raise DITChecksumMismatchError
+        with patch("src.dit_offload.compute_file_checksum", return_value=("0" * 64, "sha256")):
+            with self.assertRaises(DITChecksumMismatchError):
+                verified_offload_copy(index=1, src=src, dst=self.tmp / "corrupt.mp4", verify=True)
+
+    def test_compositor_command_includes_lut_timecode_and_watermark(self) -> None:
+        from src.dit_offload import ensure_starter_cinematic_lut
+
+        lut_file = ensure_starter_cinematic_lut(self.config.luts_dir)
+        self.assertTrue(lut_file.exists())
+
+        main_vid = self.tmp / "stitched.mp4"
+        main_vid.write_bytes(b"VID" * 100)
+        main_info = MediaInfo(main_vid, 120.0, 1920, 1080, 29.97, True, True)
+        hl = HighlightSegment("Scene 01 Take 3", 12.0, 42.0, "Emotional climax!")
+        branding = BrandingPlan(
+            intro_path=None,
+            intro_source="none",
+            overlay_path=None,
+            use_chromakey=False,
+            chromakey_color="0x00FF00",
+            chromakey_similarity=0.28,
+            chromakey_blend=0.08,
+            lut_path=lut_file,
+            lut_interp="tetrahedral",
+            enable_timecode_burnin=True,
+            timecode_position="bottom_center",
+            enable_watermark=True,
+            watermark_text="CONFIDENTIAL — ONGOJISIN STUDIO",
+            watermark_opacity=0.30,
+            watermark_position="center",
+        )
+        cmd = build_compositor_command(
+            main_video=main_vid,
+            main_info=main_info,
+            highlight=hl,
+            branding=branding,
+            output_path=self.tmp / "01_Scene.mov",
+            config=self.config,
+            use_nvenc=False,
+        )
+        joined = " ".join(cmd)
+        self.assertIn("lut3d=file=", joined)
+        self.assertIn("interp=tetrahedral", joined)
+        self.assertIn("timecode='00\\:00\\:12\\:00':rate=30", joined)
+        self.assertIn("CONFIDENTIAL — ONGOJISIN STUDIO", joined)
+
+    def test_stage5_delivery_cloud_sync_and_mocked_notifiers(self) -> None:
+        from src.notifier import deliver_session_outputs
+
+        out_dir = self.tmp / "out_sess"
+        out_dir.mkdir()
+        (out_dir / "01_Clip.mov").write_bytes(b"MOVDATA" * 100)
+        rep_html = out_dir / "DIT_Offload_Report_S1.html"
+        rep_html.write_text("<html>DIT</html>", encoding="utf-8")
+
+        sync_root = self.tmp / "cloud_drive_sync"
+        self.config.cloud_sync_dir = str(sync_root)
+        self.config.telegram_bot_token = "123:FAKE_TOKEN"
+        self.config.telegram_chat_id = "-100999"
+        self.config.webhook_url = "https://discord.com/api/webhooks/123/abc"
+        self.config.whatsapp_fonnte_token = "FONNTE_FAKE"
+        self.config.whatsapp_target = "08123456789"
+
+        class _FakeResp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b'{"ok":true}'
+
+        with (
+            patch("src.notifier._http_post_json", return_value=(200, '{"ok":true}')),
+            patch("src.notifier._http_post_multipart_file", return_value=(200, '{"ok":true}')),
+            patch("src.notifier.urllib.request.urlopen", return_value=_FakeResp()),
+        ):
+            delivery = deliver_session_outputs(
+                config=self.config,
+                session_id="S1",
+                device_label="FX3_A",
+                camera_profile_label="Sony Cinema / Alpha • CAM_A",
+                raw_count=2,
+                verified_count=2,
+                clips=[{"clip_index": 1, "title": "Scene 1", "start": 0, "end": 30, "file_size_bytes": 1048576}],
+                output_dir=out_dir,
+                dit_report_path=rep_html,
+                lut_name="Ongojisin_Rec709_Cinematic.cube",
+                elapsed_seconds=4.5,
+            )
+
+        self.assertTrue((sync_root / "S1" / "01_Clip.mov").exists())
+        self.assertTrue((sync_root / "S1" / "DIT_Offload_Report_S1.html").exists())
+        ok_channels = {c.channel for c in delivery.channels if c.ok}
+        self.assertEqual(ok_channels, {"cloud_sync", "telegram", "webhook", "whatsapp"})
+
+
 if __name__ == "__main__":
     unittest.main()

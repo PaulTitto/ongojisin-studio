@@ -50,6 +50,118 @@ def _even_dim(value: int) -> int:
     return val if val % 2 == 0 else val - 1
 
 
+def _escape_ffmpeg_filter_path(path: Path) -> str:
+    """Escape an OS file path for FFmpeg `lut3d=file='...'` / `drawtext=fontfile='...'`."""
+    posix = path.resolve().as_posix()
+    # Inside FFmpeg filter options, Windows drive colons (`C:/`) must be escaped as `C\:/`
+    return posix.replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
+
+
+def _escape_drawtext_text(text: str) -> str:
+    """Escape text safely for FFmpeg `drawtext=text='...'`."""
+    return (
+        text.replace("\\", r"\\")
+        .replace(":", r"\:")
+        .replace("'", r"\'")
+        .replace("%", r"\%")
+    )
+
+
+def _find_system_font(monospace: bool = False) -> Optional[Path]:
+    """Locate a reliable TrueType font file on Windows, macOS, or Linux."""
+    candidates: List[Path] = []
+    if monospace:
+        candidates.extend(
+            [
+                Path(r"C:\Windows\Fonts\consola.ttf"),
+                Path(r"C:\Windows\Fonts\lucon.ttf"),
+                Path(r"C:\Windows\Fonts\cour.ttf"),
+                Path("/System/Library/Fonts/Menlo.ttc"),
+                Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
+            ]
+        )
+    candidates.extend(
+        [
+            Path(r"C:\Windows\Fonts\segoeui.ttf"),
+            Path(r"C:\Windows\Fonts\arial.ttf"),
+            Path("/System/Library/Fonts/Helvetica.ttc"),
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        ]
+    )
+    for font_path in candidates:
+        if font_path.exists() and font_path.is_file():
+            return font_path
+    return None
+
+
+def _seconds_to_smpte_tc(seconds: float, fps: float) -> str:
+    """Format seconds into escaped SMPTE timecode `HH\\:MM\\:SS\\:FF` for FFmpeg drawtext."""
+    rate = max(1, int(round(fps)))
+    total_frames = max(0, int(round(max(0.0, seconds) * rate)))
+    ff = total_frames % rate
+    total_secs = total_frames // rate
+    ss = total_secs % 60
+    mm = (total_secs // 60) % 60
+    hh = (total_secs // 3600) % 24
+    return f"{hh:02d}\\:{mm:02d}\\:{ss:02d}\\:{ff:02d}"
+
+
+def _build_dailies_drawtext_filters(
+    branding: BrandingPlan,
+    *,
+    target_w: int,
+    target_h: int,
+    target_fps: float,
+    clip_start: float,
+) -> List[str]:
+    """Build FFmpeg `drawtext` filter expressions for Dailies Watermark & Timecode Burn-In."""
+    exprs: List[str] = []
+
+    if branding.enable_watermark and branding.watermark_text.strip():
+        font = _find_system_font(monospace=False)
+        font_opt = f"fontfile='{_escape_ffmpeg_filter_path(font)}':" if font else ""
+        wm_text = _escape_drawtext_text(branding.watermark_text.strip())
+        wm_size = max(18, int(target_h * 0.036))
+        opacity = min(1.0, max(0.05, float(branding.watermark_opacity)))
+        pos = branding.watermark_position.lower()
+        if pos == "top_right":
+            xy = "x=w-text_w-28:y=26"
+        elif pos == "bottom_left":
+            xy = "x=28:y=h-text_h-26"
+        else:
+            xy = "x=(w-text_w)/2:y=(h-text_h)/2"
+
+        exprs.append(
+            f"drawtext={font_opt}text='{wm_text}':fontsize={wm_size}:"
+            f"fontcolor=white@{opacity:.2f}:shadowcolor=black@{min(0.6, opacity + 0.12):.2f}:"
+            f"shadowx=2:shadowy=2:{xy}"
+        )
+
+    if branding.enable_timecode_burnin:
+        mono_font = _find_system_font(monospace=True)
+        font_opt = f"fontfile='{_escape_ffmpeg_filter_path(mono_font)}':" if mono_font else ""
+        tc_rate = max(1, int(round(target_fps)))
+        tc_start = _seconds_to_smpte_tc(clip_start, tc_rate)
+        tc_size = max(16, int(target_h * 0.032))
+        tc_pos = branding.timecode_position.lower()
+        if tc_pos == "top_right":
+            xy = "x=w-text_w-24:y=20"
+        elif tc_pos == "top_left":
+            xy = "x=24:y=20"
+        elif tc_pos == "bottom_right":
+            xy = "x=w-text_w-24:y=h-text_h-22"
+        else:
+            xy = "x=(w-text_w)/2:y=h-text_h-22"
+
+        exprs.append(
+            f"drawtext={font_opt}timecode='{tc_start}':rate={tc_rate}:"
+            f"fontsize={tc_size}:fontcolor=white@0.92:box=1:boxcolor=black@0.58:"
+            f"boxborderw=8:{xy}"
+        )
+
+    return exprs
+
+
 def build_compositor_command(
     *,
     main_video: Path,
@@ -101,15 +213,30 @@ def build_compositor_command(
 
     filters: List[str] = []
 
-    # 1. Normalize trimmed main video stream
+    # 1. Normalize trimmed main video stream (+ optional 3D .cube LUT color grading BEFORE overlay)
+    lut_chain = ""
+    if branding.lut_path is not None and branding.lut_path.exists():
+        escaped_lut = _escape_ffmpeg_filter_path(branding.lut_path)
+        interp = branding.lut_interp if branding.lut_interp in {"tetrahedral", "trilinear", "nearest"} else "tetrahedral"
+        lut_chain = f",lut3d=file='{escaped_lut}':interp={interp}"
+
     filters.append(
         f"[0:v]setpts=PTS-STARTPTS,"
         f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
         f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,"
-        f"fps={target_fps},setsar=1,format=yuv420p[main_base]"
+        f"fps={target_fps},setsar=1{lut_chain},format=yuv420p[main_base]"
     )
 
     # 2. Apply Nano Banana overlay (transparent PNG or #00FF00 chromakey)
+    dailies_filters = _build_dailies_drawtext_filters(
+        branding,
+        target_w=target_w,
+        target_h=target_h,
+        target_fps=target_fps,
+        clip_start=clip_start,
+    )
+    post_ov_label = "[main_ov]" if dailies_filters else "[main_v]"
+
     if overlay_idx is not None:
         if branding.use_chromakey:
             filters.append(
@@ -122,10 +249,14 @@ def build_compositor_command(
                 f"[{overlay_idx}:v]scale={target_w}:{target_h},format=rgba[ov_ready]"
             )
         filters.append(
-            "[main_base][ov_ready]overlay=0:0:eof_action=repeat,format=yuv420p[main_v]"
+            f"[main_base][ov_ready]overlay=0:0:eof_action=repeat,format=yuv420p{post_ov_label}"
         )
     else:
-        filters.append("[main_base]copy[main_v]")
+        filters.append(f"[main_base]copy{post_ov_label}")
+
+    # 2B. Apply Dailies Watermark & Timecode Burn-In on top of main video
+    if dailies_filters:
+        filters.append(f"[main_ov]{','.join(dailies_filters)},format=yuv420p[main_v]")
 
     # 3. Normalize main audio stream (or synthesize silence if main video is mute)
     if main_info.has_audio:

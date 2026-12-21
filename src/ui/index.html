@@ -111,18 +111,22 @@
         <section class="drawer-panel active" id="panel-media">
           <div class="panel-header">
             <div>
-              <h2>Media Bin &amp; USB</h2>
-              <p class="panel-sub">Deteksi otomatis .mkv, .mok, .mp4, .mov</p>
+              <h2>Media Bin &amp; DIT Card</h2>
+              <p class="panel-sub">Auto-detect Sony, Canon, DJI, GoPro, BRAW &amp; USB</p>
             </div>
-            <button class="btn-mini" id="btnForceRun" title="Paksa proses ulang meskipun sudah di history.db">⚡ Force</button>
+            <div class="btn-row-gap">
+              <button class="btn-mini hidden" id="btnOpenDitReport" title="Buka Laporan DIT Offload HTML">📄 DIT</button>
+              <button class="btn-mini" id="btnForceRun" title="Paksa proses ulang meskipun sudah di history.db">⚡ Force</button>
+            </div>
           </div>
 
-          <!-- Detected USB Drive Banner -->
+          <!-- Detected USB Drive / Camera Card Banner -->
           <div class="usb-drive-card" id="usbDriveCard">
-            <div class="usb-drive-icon">🔌</div>
+            <div class="usb-drive-icon">🎥</div>
             <div class="usb-drive-info">
-              <div class="usb-drive-name" id="usbDriveName">Menunggu Flashdisk USB...</div>
-              <div class="usb-drive-meta" id="usbDriveMeta">Colok flashdisk ke laptop untuk auto-detect video</div>
+              <div class="usb-drive-name" id="usbDriveName">Menunggu Kartu Kamera / USB...</div>
+              <div class="usb-drive-meta" id="usbDriveMeta">Colok SD/CFexpress/USB — auto-detect kamera &amp; checksum SHA-256</div>
+              <div class="dit-badge-row" id="ditBadgeRow"></div>
             </div>
           </div>
 
@@ -235,7 +239,70 @@
                 <input type="checkbox" id="brandingVeoPerClip" />
                 <span>Generate Veo unik per klip (nonaktif = 1 per sesi)</span>
               </label>
-              <button class="btn btn-primary btn-full" id="btnSaveBranding">💾 Terapkan &amp; Simpan Branding</button>
+            </div>
+
+            <!-- DIT 3D LUT Color Grading Card -->
+            <div class="subcard">
+              <div class="subcard-title-row">
+                <span class="subcard-title">🎨 Color Grading (.cube 3D LUT)</span>
+                <label class="switch-inline compact">
+                  <input type="checkbox" id="brandingLutToggle" />
+                  <span class="switch-slider"></span>
+                </label>
+              </div>
+              <p class="helper-text">Konversi footage Log (S-Log3 / C-Log / V-Log / D-Log) ke Rec.709 sinematik sebelum overlay.</p>
+              <div class="field-row">
+                <label>File LUT Aktif</label>
+                <select id="brandingLutSelect" class="studio-input"></select>
+              </div>
+              <div class="dropzone compact" id="lutDropzone">
+                <div class="dropzone-placeholder" id="lutDropPlaceholder">
+                  <span>Seret file <strong>.cube</strong> LUT atau klik untuk upload</span>
+                  <small>Tersimpan otomatis di <code>assets/luts/</code></small>
+                </div>
+                <input type="file" id="lutFileInput" accept=".cube" hidden />
+              </div>
+            </div>
+
+            <!-- Dailies Timecode Burn-In & Watermark Security Card -->
+            <div class="subcard">
+              <div class="subcard-title-row">
+                <span class="subcard-title">🛡️ Dailies Timecode &amp; Watermark</span>
+                <span class="tag cyan" id="dailiesSecTag">Preview Live</span>
+              </div>
+              <label class="checkbox-row">
+                <input type="checkbox" id="brandingTcToggle" />
+                <span>Aktifkan Timecode Burn-In (<code>HH:MM:SS:FF</code>)</span>
+              </label>
+              <div class="field-row">
+                <label>Posisi Timecode</label>
+                <select id="brandingTcPos" class="studio-input">
+                  <option value="bottom_center">Bawah Tengah (Standar Dailies)</option>
+                  <option value="bottom_right">Bawah Kanan</option>
+                  <option value="top_right">Atas Kanan</option>
+                  <option value="top_left">Atas Kiri</option>
+                </select>
+              </div>
+              <label class="checkbox-row">
+                <input type="checkbox" id="brandingWmToggle" />
+                <span>Aktifkan Watermark Review Anti-Bocor</span>
+              </label>
+              <div class="field-row">
+                <label>Teks Watermark</label>
+                <input type="text" id="brandingWmText" class="studio-input" value="CONFIDENTIAL — ONGOJISIN STUDIO — CLIENT REVIEW" />
+              </div>
+              <div class="field-row">
+                <label>Posisi &amp; Opacity (<span id="brandingWmOpacityVal">28%</span>)</label>
+                <div class="input-with-btn">
+                  <select id="brandingWmPos" class="studio-input">
+                    <option value="center">Tengah Layar</option>
+                    <option value="top_right">Atas Kanan</option>
+                    <option value="bottom_left">Bawah Kiri</option>
+                  </select>
+                  <input type="range" id="brandingWmOpacity" min="0.08" max="0.85" step="0.02" value="0.28" style="width:95px; accent-color:var(--cyan)" />
+                </div>
+              </div>
+              <button class="btn btn-primary btn-full" id="btnSaveBranding">💾 Terapkan &amp; Simpan Branding + DIT</button>
             </div>
           </div>
         </section>
@@ -319,6 +386,69 @@
               </label>
             </div>
 
+            <!-- DIT Offload Pro & Dual-Copy Archive Card -->
+            <div class="subcard">
+              <span class="subcard-title">🛡️ DIT Offload Pro &amp; Backup Archive</span>
+              <label class="checkbox-row">
+                <input type="checkbox" id="setDitChecksum" checked />
+                <span>Verifikasi Checksum Bit-for-Bit (SHA-256 anti-korup)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="setDitReport" checked />
+                <span>Cetak otomatis DIT Offload Report HTML + Thumbnail</span>
+              </label>
+              <div class="field-row">
+                <label>Folder Dual-Copy Archive (Opsional)</label>
+                <div class="input-with-btn">
+                  <input type="text" id="setDitArchiveDir" class="studio-input" placeholder="D:\Film_Raw_Archive" />
+                  <button class="btn-icon-tiny" type="button" id="btnPickArchiveDir" title="Pilih folder backup raw">📁</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Stage 5: Auto-Delivery & Production Notifications -->
+            <div class="subcard">
+              <span class="subcard-title">📡 Auto-Delivery &amp; Notifikasi Sutradara / Klien</span>
+              <div class="field-row">
+                <label>Folder Cloud Sync (Google Drive / OneDrive / NAS)</label>
+                <div class="input-with-btn">
+                  <input type="text" id="setCloudSyncDir" class="studio-input" placeholder="G:\My Drive\Ongojisin_Dailies" />
+                  <button class="btn-icon-tiny" type="button" id="btnPickCloudDir" title="Pilih folder Google Drive / NAS">📁</button>
+                </div>
+              </div>
+              <div class="field-row">
+                <label>Telegram Bot Token</label>
+                <div class="input-with-btn">
+                  <input type="password" id="setTgToken" class="studio-input" placeholder="123456:ABC..." />
+                  <button class="btn-icon-tiny" type="button" data-toggle-pw="setTgToken">👁</button>
+                </div>
+              </div>
+              <div class="field-row">
+                <label>Telegram Chat / Group ID</label>
+                <input type="text" id="setTgChatId" class="studio-input" placeholder="-1001234567890" />
+              </div>
+              <label class="checkbox-row">
+                <input type="checkbox" id="setTgSendReport" checked />
+                <span>Lampirkan file DIT Offload Report HTML ke Telegram</span>
+              </label>
+              <div class="field-row">
+                <label>Webhook URL (Discord / Slack / n8n / Make)</label>
+                <input type="text" id="setWebhookUrl" class="studio-input" placeholder="https://discord.com/api/webhooks/..." />
+              </div>
+              <div class="field-row">
+                <label>WhatsApp Fonnte Token</label>
+                <div class="input-with-btn">
+                  <input type="password" id="setWaToken" class="studio-input" placeholder="Fonnte API Token" />
+                  <button class="btn-icon-tiny" type="button" data-toggle-pw="setWaToken">👁</button>
+                </div>
+              </div>
+              <div class="field-row">
+                <label>Target WhatsApp (Nomor / Grup ID)</label>
+                <input type="text" id="setWaTarget" class="studio-input" placeholder="0812xxxx atau ID Grup WA" />
+              </div>
+              <button class="btn btn-secondary btn-full" type="button" id="btnTestNotify">🔔 Test Kirim Notifikasi</button>
+            </div>
+
             <button class="btn btn-primary btn-full" id="btnSaveSettings">💾 Simpan Pengaturan ke .env</button>
           </div>
         </section>
@@ -366,6 +496,9 @@
             <video id="studioPlayer" preload="metadata" playsinline></video>
             <!-- Real-time Overlay Canvas (supports both transparent PNG and live #00FF00 chromakey preview!) -->
             <canvas id="overlayPreviewCanvas" class="overlay-canvas"></canvas>
+            <!-- Real-time Dailies Security Preview HUD (Watermark + SMPTE Timecode) -->
+            <div id="monitorWatermarkHud" class="monitor-watermark hidden">CONFIDENTIAL — ONGOJISIN STUDIO</div>
+            <div id="monitorTimecodeHud" class="monitor-tc-hud hidden">00:00:00:00</div>
 
             <div class="monitor-empty" id="monitorEmpty">
               <div class="monitor-logo">▶</div>
@@ -413,8 +546,8 @@
             <div class="stage-item" data-stage="1">
               <div class="stage-num">1</div>
               <div class="stage-body">
-                <div class="stage-name">Auto-Ingest &amp; Stitch</div>
-                <div class="stage-desc">Copy kronologis • FFmpeg -c copy</div>
+                <div class="stage-name">DIT Offload &amp; Stitch</div>
+                <div class="stage-desc">Camera Detect • SHA-256 • -c copy</div>
               </div>
               <span class="stage-dot" id="stageDot1"></span>
             </div>
@@ -437,8 +570,8 @@
             <div class="stage-item" data-stage="4">
               <div class="stage-num">4</div>
               <div class="stage-body">
-                <div class="stage-name">Render .MOV &amp; Cleanup</div>
-                <div class="stage-desc">GPU NVENC / CPU • Hapus staging</div>
+                <div class="stage-name">Render .MOV &amp; Delivery</div>
+                <div class="stage-desc">LUT/TC/WM • DIT Report • Notif</div>
               </div>
               <span class="stage-dot" id="stageDot4"></span>
             </div>
